@@ -55,6 +55,7 @@ function solve_planning_problem(m::Model,planning_variables::Vector{String})
                 planning_sol = process_planning_sol(m,planning_variables)
                 LB = objective_value(m)
             else
+                write_to_file(m, joinpath(pwd(),"planning.lp"))
                 error("Planning solution failed with BarHomogeneous and Numeric Focus. This should not happen.")
             end
             set_attribute(m, "BarHomogeneous", 0)
