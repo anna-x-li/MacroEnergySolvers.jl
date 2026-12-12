@@ -24,22 +24,43 @@ function solve_planning_problem(m::Model,planning_variables::Vector{String})
 	
 	
     optimize!(m)
-
+    
     if solved_and_feasible(m)
         planning_sol = process_planning_sol(m,planning_variables)
         LB = objective_value(m)
     else
-        compute_conflict!(m)
-        list_of_conflicting_constraints = ConstraintRef[];
-        for (F, S) in list_of_constraint_types(m)
-            for con in all_constraints(m, F, S)
-                if get_attribute(con, MOI.ConstraintConflictStatus()) == MOI.IN_CONFLICT
-                    push!(list_of_conflicting_constraints, con)
+        unset_silent(m)
+        optimize!(m)
+        status = termination_status(m)
+        print("Planning model solution status: $status")
+        if status == INFEASIBLE
+            compute_conflict!(m)
+            list_of_conflicting_constraints = ConstraintRef[];
+            for (F, S) in list_of_constraint_types(m)
+                for con in all_constraints(m, F, S)
+                    if get_attribute(con, MOI.ConstraintConflictStatus()) == MOI.IN_CONFLICT
+                        push!(list_of_conflicting_constraints, con)
+                    end
                 end
             end
+            display(list_of_conflicting_constraints)
+            error("The planning solution is infeasible. This should not happen.")
+        elseif status == INFEASIBLE_OR_UNBOUNDED || status == NUMERICAL_ERROR
+            print("Planning model failed due to Numerical Trouble - resolving with BarHomogeneous and NumericFocus")
+            set_attribute(m, "BarHomogeneous", 1)
+            set_attribute(m, "NumericFocus", 3)
+            optimize!(m)
+            
+            if solved_and_feasible(m)
+                planning_sol = process_planning_sol(m,planning_variables)
+                LB = objective_value(m)
+            else
+                error("Planning solution failed with BarHomogeneous and Numeric Focus. This should not happen.")
+            end
+            set_attribute(m, "BarHomogeneous", 0)
+            set_attribute(m, "NumericFocus", 0)
         end
-        display(list_of_conflicting_constraints)
-        error("The planning solution failed. This should not happen.")
+        set_silent(m)
     end
 
     return planning_sol, LB
