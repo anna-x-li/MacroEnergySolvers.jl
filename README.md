@@ -29,3 +29,16 @@ In the case of Benders decomposition, the user must generate the inputs for func
         :Distributed => false
     )
     ```
+
+## Benders subproblem diagnostics
+
+Each worker logs a timestamp, iteration, worker ID, host, subproblem index and
+current process memory (`rss_mib`) before and after each operational solve and
+feasibility solve. Completed solves also report the termination, primal and dual
+statuses. The first distributed worker prints Gurobi's solver output for both
+stages. Look for `stage=operational` and `stage=feasibility` in the job log.
+
+RSS covers the whole worker, including all its models and native solver memory.
+It can miss peaks inside a solve and appears as `missing` when Linux process
+statistics are unavailable. Set `export MES_BENDERS_DIAGNOSTICS=0` before
+starting Julia to disable the additional output.

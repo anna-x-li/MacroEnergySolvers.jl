@@ -85,13 +85,31 @@ function fix_linking_variables!(m::Model,planning_sol::NamedTuple,linking_variab
 	end
 end
 
-function solve_subproblem(m::Model,planning_sol::NamedTuple,linking_variables_sub::Vector{String},expect_feasible_subproblems::Bool)
+function optimize_subproblem!(m::Model, stage, index, iteration, log_solver)
+    get(ENV, "MES_BENDERS_DIAGNOSTICS", "1") == "0" && return optimize!(m)
+
+    # Only one distributed worker emits the full Gurobi log. Restore silence
+    # on the backend directly so JuMP keeps the solved model's results valid.
+    verbose = log_solver && solver_name(m) == "Gurobi" && MOI.get(backend(m), MOI.Silent())
+    log_subproblem_event(m, stage, :before, index, iteration)
+    try
+        verbose && unset_silent(m)
+        optimize!(m)
+        log_subproblem_event(m, stage, :after, index, iteration)
+    finally
+        verbose && MOI.set(backend(m), MOI.Silent(), true)
+    end
+    return nothing
+end
+
+function solve_subproblem(m::Model,planning_sol::NamedTuple,linking_variables_sub::Vector{String},expect_feasible_subproblems::Bool;
+                          index=missing, iteration=missing, log_solver=false)
 	
     ### Solve the operational subproblem. If it is infeasible, compute feasibility cuts.
 
 	fix_linking_variables!(m,planning_sol,linking_variables_sub)
 
-	optimize!(m)
+    optimize_subproblem!(m, :operational, index, iteration, log_solver)
 	
 	if solved_with_duals(m)
 		op_cost = objective_value(m);
@@ -110,14 +128,14 @@ function solve_subproblem(m::Model,planning_sol::NamedTuple,linking_variables_su
         display(list_of_conflicting_constraints)
         error("The subproblem is infeasible, but ExpectFeasibleSubproblems = true. Set it to false to generate feasibility cuts.")
     else
-        @info "Subproblem is infeasible, generating feasibility cut..."
+        @info "Generating feasibility cut for subproblem $index after the operational solve returned no feasible primal-dual pair."
         #### Feasibility cuts generation based on https://link.springer.com/chapter/10.1007/978-3-030-45771-6_7 
         
         unfix.(m[:slack_max]);
         objfun = objective_function(m);
         @objective(m, Min, m[:slack_max])
         
-        optimize!(m)
+        optimize_subproblem!(m, :feasibility, index, iteration, log_solver)
         if !solved_with_duals(m)
             compute_conflict!(m)
             list_of_conflicting_constraints = ConstraintRef[];
@@ -146,14 +164,16 @@ function solve_subproblem(m::Model,planning_sol::NamedTuple,linking_variables_su
 end
 
 
-function solve_local_subproblems(subproblem_local::Vector{Dict{Any,Any}},planning_sol::NamedTuple, expect_feasible_subproblems::Bool)
+function solve_local_subproblems(subproblem_local::Vector{Dict{Any,Any}},planning_sol::NamedTuple, expect_feasible_subproblems::Bool;
+                                 iteration=missing, log_solver=false)
 
     local_sol=Dict();
     for sp in subproblem_local
         m = sp[:model];
         linking_variables_sub = sp[:linking_variables_sub]
         w = sp[:subproblem_index];
-		local_sol[w] = solve_subproblem(m,planning_sol,linking_variables_sub,expect_feasible_subproblems);
+        local_sol[w] = solve_subproblem(m, planning_sol, linking_variables_sub, expect_feasible_subproblems;
+                                       index=w, iteration=iteration, log_solver=log_solver)
     end
     return local_sol
 end
@@ -186,15 +206,19 @@ A merged dictionary containing results from all subproblems, where each entry co
 Uses `@sync` and `@async` for coordinated parallel execution, with results fetched from each worker
 and merged into a single dictionary containing all subproblem solutions.
 """
-function solve_subproblems(m_subproblems::DArray{Dict{Any, Any}, 1, Vector{Dict{Any, Any}}},planning_sol::NamedTuple,expect_feasible_subproblems::Bool)
+function solve_subproblems(m_subproblems::DArray{Dict{Any, Any}, 1, Vector{Dict{Any, Any}}},planning_sol::NamedTuple,expect_feasible_subproblems::Bool;
+                           iteration=missing)
 
     p_id = workers();
     np_id = length(p_id);
 
     sub_results = [Dict() for k in 1:np_id];
 
+    # Select the verbose worker here because workers can see different process orderings.
     @sync for k in 1:np_id
-              @async sub_results[k]= @fetchfrom p_id[k] solve_local_subproblems(localpart(m_subproblems),planning_sol,expect_feasible_subproblems); ### This is equivalent to fetch(@spawnat p .....)
+        @async sub_results[k] = @fetchfrom p_id[k] solve_local_subproblems(
+            localpart(m_subproblems), planning_sol, expect_feasible_subproblems;
+            iteration=iteration, log_solver=(k == 1))
     end
 
 	sub_results = merge(sub_results...);
@@ -203,9 +227,10 @@ function solve_subproblems(m_subproblems::DArray{Dict{Any, Any}, 1, Vector{Dict{
 end
 
 
-function solve_subproblems(m_subproblems::Vector{Dict{Any, Any}},planning_sol::NamedTuple,expect_feasible_subproblems::Bool)
+function solve_subproblems(m_subproblems::Vector{Dict{Any, Any}},planning_sol::NamedTuple,expect_feasible_subproblems::Bool;
+                           iteration=missing)
     
-    sub_results = solve_local_subproblems(m_subproblems,planning_sol,expect_feasible_subproblems); 
+    sub_results = solve_local_subproblems(m_subproblems, planning_sol, expect_feasible_subproblems; iteration=iteration)
 
     return sub_results
 end
