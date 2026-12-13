@@ -25,7 +25,7 @@ stabilization parameter γ.
 A NamedTuple containing the solution of the stabilized problem with the same structure as the input `planning_sol`
 
 """
-function solve_int_level_set_problem(m::Model,planning_variables::Vector{String},planning_sol::NamedTuple,LB,UB,γ)
+function solve_int_level_set_problem(m::Model,planning_variables::Vector{String},planning_sol::NamedTuple,LB,UB,γ; iteration=nothing, diagnostics=true)
 	
 	### Interior point regularization based on https://ieeexplore.ieee.org/document/10829583
 
@@ -35,7 +35,7 @@ function solve_int_level_set_problem(m::Model,planning_variables::Vector{String}
 
 	@objective(m, Min, 0*sum(m[:vTHETA][1]))
 
-    optimize!(m)
+    diagnostic_solve!(m, :level_set; iteration, diagnostics)
 
 	if solved_and_feasible(m)
 
