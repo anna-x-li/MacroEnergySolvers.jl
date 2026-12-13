@@ -29,3 +29,31 @@ In the case of Benders decomposition, the user must generate the inputs for func
         :Distributed => false
     )
     ```
+
+## Benders diagnostics
+
+Diagnostics are on by default. To suppress detailed Gurobi output, set
+`setup[:BendersSolverTrace] = false`. Set `setup[:BendersDiagnostics] = false`
+to disable all new solve and matrix diagnostics, including that trace.
+
+- Search for `Benders solve` to match start and end events by node, worker,
+  iteration, subproblem and stage. The one-based `batch` is the position in
+  that worker's local loop. Workers can advance independently. The initial
+  planning solve uses `:initial`. Each retry has its own stage.
+- Compare `rss_MiB` (Linux process memory) at `:local_model`, `:operational`
+  and `:feasibility`. An abrupt process kill may leave only a start event.
+  These samples can miss transient peaks. A feasibility solve means that
+  the first solve lacked a usable primal/dual pair. Check its termination status.
+- When Gurobi.jl is loaded, the optional extension reports current and peak
+  Gurobi environment allocations in GB where supported. The peak covers the
+  environment lifetime and can span several solves. The first worker's first
+  subproblem in iteration 0 gets native Gurobi output for both solves if needed.
+  For a previously developed checkout, run `Pkg.resolve()` in the calling
+  environment and restart Julia so its manifest includes the extension.
+- Search for `Benders cuts` and `Planning matrix after cuts` to compare
+  absolute nonzero coefficient ranges in the scalar affine rows before and
+  after each update. The summary reports linking coefficients separately,
+  the IDs producing the extremes, and the range of feasibility objectives.
+  `invalid` lists nonfinite cost or coefficient inputs. `impossible` flags
+  positive slack with all linking coefficients exactly zero. Inspect tiny
+  positive values against solver tolerances. These warnings do not filter cuts.

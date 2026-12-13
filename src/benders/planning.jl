@@ -10,61 +10,53 @@ particularly with negative capacities, by rounding small values to zero if neede
 - `m::Model`: The JuMP model representing the planning problem
 - `planning_variables::Vector{String}`: Names of the variables of the planning problem
 
-# Returns
-A NamedTuple containing:
-- `fixed_cost`: Fixed cost component of the solution 
-- `values`: Dictionary mapping linking variable names to their optimal values
-
-# Notes
-If negative capacities are detected, the solver will be reconfigured with `Crossover = 1` 
-and the problem will be re-solved. If the solution fails, the function will compute
-and display conflicting constraints (if the solver supports it) before throwing an error.
+Returns the planning solution and lower bound. Log each attempt before changing the
+model, and restore solver settings even when a retry fails.
 """
-function solve_planning_problem(m::Model,planning_variables::Vector{String})
-	
-	
-    optimize!(m)
-    
-    if solved_and_feasible(m)
-        planning_sol = process_planning_sol(m,planning_variables)
-        LB = objective_value(m)
-    else
-        unset_silent(m)
-        optimize!(m)
-        status = termination_status(m)
-        print("Planning model solution status: $status")
-        if status == INFEASIBLE
-            compute_conflict!(m)
-            list_of_conflicting_constraints = ConstraintRef[];
-            for (F, S) in list_of_constraint_types(m)
-                for con in all_constraints(m, F, S)
-                    if get_attribute(con, MOI.ConstraintConflictStatus()) == MOI.IN_CONFLICT
-                        push!(list_of_conflicting_constraints, con)
+function solve_planning_problem(m::Model, planning_variables::Vector{String};
+                                iteration=nothing, diagnostics=true)
+    diagnostic_solve!(m, :planning; iteration, diagnostics)
+    if !solved_and_feasible(m)
+        silent = get_attribute(m, MOI.Silent())
+        try
+            unset_silent(m)
+            diagnostic_solve!(m, :planning_retry; iteration, diagnostics)
+            status = termination_status(m)
+            if !solved_and_feasible(m) && status == INFEASIBLE
+                compute_conflict!(m)
+                list_of_conflicting_constraints = ConstraintRef[];
+                for (F, S) in list_of_constraint_types(m)
+                    for con in all_constraints(m, F, S)
+                        if get_attribute(con, MOI.ConstraintConflictStatus()) == MOI.IN_CONFLICT
+                            push!(list_of_conflicting_constraints, con)
+                        end
                     end
                 end
+                display(list_of_conflicting_constraints)
+                error("The planning solution is infeasible. This should not happen.")
+            elseif !solved_and_feasible(m) && status in (INFEASIBLE_OR_UNBOUNDED, NUMERICAL_ERROR) &&
+                   occursin("Gurobi", solver_name(m))
+                homogeneous = get_attribute(m, "BarHomogeneous")
+                focus = get_attribute(m, "NumericFocus")
+                try
+                    set_attribute(m, "BarHomogeneous", 1)
+                    set_attribute(m, "NumericFocus", 3)
+                    diagnostic_solve!(m, :planning_numeric_retry; iteration, diagnostics)
+                    if !solved_and_feasible(m)
+                        write_to_file(m, joinpath(pwd(), "planning.lp"))
+                    end
+                finally
+                    MOI.set(backend(m), MOI.RawOptimizerAttribute("BarHomogeneous"), homogeneous)
+                    MOI.set(backend(m), MOI.RawOptimizerAttribute("NumericFocus"), focus)
+                end
             end
-            display(list_of_conflicting_constraints)
-            error("The planning solution is infeasible. This should not happen.")
-        elseif status == INFEASIBLE_OR_UNBOUNDED || status == NUMERICAL_ERROR
-            print("Planning model failed due to Numerical Trouble - resolving with BarHomogeneous and NumericFocus")
-            set_attribute(m, "BarHomogeneous", 1)
-            set_attribute(m, "NumericFocus", 3)
-            optimize!(m)
-            
-            if solved_and_feasible(m)
-                planning_sol = process_planning_sol(m,planning_variables)
-                LB = objective_value(m)
-            else
-                write_to_file(m, joinpath(pwd(),"planning.lp"))
-                error("Planning solution failed with BarHomogeneous and Numeric Focus. This should not happen.")
-            end
-            set_attribute(m, "BarHomogeneous", 0)
-            set_attribute(m, "NumericFocus", 0)
+        finally
+            # Restoring via JuMP marks the solved model dirty and hides its solution.
+            silent && MOI.set(backend(m), MOI.Silent(), true)
         end
-        set_silent(m)
     end
-
-    return planning_sol, LB
+    solved_and_feasible(m) || error("Planning solve failed: $(termination_status(m)), $(primal_status(m))")
+    return process_planning_sol(m, planning_variables), objective_value(m)
 end
 
 function add_approximate_variable_cost!(m::Model, number_of_subproblems::Int)

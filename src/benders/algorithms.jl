@@ -54,7 +54,9 @@ function benders(planning_problem::Model,subproblems::Union{Vector{Dict{Any, Any
 	end
 	@info("Running Benders decomposition algorithm from `MacroEnergySolvers.jl`")
 	
-	expect_feasible_subproblems = setup[:ExpectFeasibleSubproblems];
+	diagnostics = get(setup, :BendersDiagnostics, true)
+    trace_solver = get(setup, :BendersSolverTrace, true)
+    expect_feasible_subproblems = setup[:ExpectFeasibleSubproblems];
 
 	if expect_feasible_subproblems == true
 		@info("Feasibility cuts will not be computed because ExpectFeasibleSubproblems is set to true.")
@@ -99,7 +101,7 @@ function benders(planning_problem::Model,subproblems::Union{Vector{Dict{Any, Any
 	end
 
     #### Initialize UB and LB
-	planning_sol, LB = solve_planning_problem(planning_problem,planning_variables);
+	planning_sol, LB = solve_planning_problem(planning_problem, planning_variables; iteration=:initial, diagnostics)
 
     UB = Inf;
 
@@ -113,6 +115,8 @@ function benders(planning_problem::Model,subproblems::Union{Vector{Dict{Any, Any
 
 	planning_sol_hist = [planning_sol.values[s] for s in planning_variables];
 
+    matrix_range = diagnostics ? planning_range(planning_problem) : nothing
+
     #### Run Benders iterations
     for k = 0:MaxIter
 		
@@ -120,7 +124,8 @@ function benders(planning_problem::Model,subproblems::Union{Vector{Dict{Any, Any
 
 		planning_sol_hist = hcat(planning_sol_hist, [planning_sol.values[s] for s in planning_variables])
 		
-        subop_sol = solve_subproblems(subproblems,planning_sol,expect_feasible_subproblems);
+        subop_sol = solve_subproblems(subproblems, planning_sol, expect_feasible_subproblems;
+            iteration=k, diagnostics, verbose=trace_solver && k == 0)
         
 		cpu_subop_sol = time()-start_subop_sol;
 		@info("Solving the subproblems required $(tidy_timing(cpu_subop_sol)) seconds")
@@ -135,14 +140,15 @@ function benders(planning_problem::Model,subproblems::Union{Vector{Dict{Any, Any
 		@info("Updating the planning problem....")
 		time_start_update = time()
 
-		update_planning_problem_multi_cuts!(planning_problem,subop_sol,planning_sol,linking_variables_sub)
+		update_planning_problem_multi_cuts!(planning_problem, subop_sol, planning_sol, linking_variables_sub;
+            iteration=k, matrix_range)
 
 		time_planning_update = time()-time_start_update
 		@info("Done updating the planning problem. It took $(tidy_timing(time_planning_update)) seconds).")
 
 		start_planning_sol = time()
 
-		unst_planning_sol, LBnew = solve_planning_problem(planning_problem,planning_variables);
+		unst_planning_sol, LBnew = solve_planning_problem(planning_problem, planning_variables; iteration=k, diagnostics)
 
 		cpu_planning_sol = time()-start_planning_sol;
 		@info("Solving the planning problem required $(tidy_timing(cpu_planning_sol)) seconds")
@@ -175,7 +181,7 @@ function benders(planning_problem::Model,subproblems::Union{Vector{Dict{Any, Any
 					UB = Inf;
 					set_integer.(integer_variables)
 					set_binary.(binary_variables)
-					planning_sol, LB = solve_planning_problem(planning_problem,planning_variables);
+					planning_sol, LB = solve_planning_problem(planning_problem, planning_variables; iteration=k, diagnostics)
 					planning_sol_best = deepcopy(planning_sol);
 					# UB was reset to Inf, so there is no evaluated incumbent yet. Clear the
 					# relaxed-phase subproblem solutions rather than leave them paired with the
@@ -215,7 +221,7 @@ function benders(planning_problem::Model,subproblems::Union{Vector{Dict{Any, Any
 						fix(v,unst_planning_sol.values[name(v)];force=true)
 					end
                     @info("Solving the interior level set problem with γ = $γ")
-					planning_sol = solve_int_level_set_problem(planning_problem,planning_variables,unst_planning_sol,LB,UB,γ);
+					planning_sol = solve_int_level_set_problem(planning_problem,planning_variables,unst_planning_sol,LB,UB,γ; iteration=k, diagnostics)
 					unfix.(integer_variables)
 					unfix.(binary_variables)
 					set_integer.(integer_variables)
@@ -224,7 +230,7 @@ function benders(planning_problem::Model,subproblems::Union{Vector{Dict{Any, Any
 					set_lower_bound.(binary_variables,0.0)
 				else
                     @info("Solving the interior level set problem with γ = $γ")
-					planning_sol = solve_int_level_set_problem(planning_problem,planning_variables,unst_planning_sol,LB,UB,γ);
+					planning_sol = solve_int_level_set_problem(planning_problem,planning_variables,unst_planning_sol,LB,UB,γ; iteration=k, diagnostics)
 				end
 				cpu_stab_method = time()-start_stab_method;
 				@info("Solving the interior level set problem required $(tidy_timing(cpu_stab_method)) seconds")
@@ -245,12 +251,30 @@ function benders(planning_problem::Model,subproblems::Union{Vector{Dict{Any, Any
 	
 end
 
-function update_planning_problem_multi_cuts!(m::Model,subop_sol::Dict,planning_sol::NamedTuple,linking_variables_sub::Dict)
-    
-	W = keys(subop_sol);
-	
-    @constraint(m,[w in W],subop_sol[w].theta_coeff*m[:vTHETA][w] >= subop_sol[w].op_cost + sum(subop_sol[w].lambda[i]*(variable_by_name(m,linking_variables_sub[w][i]) - planning_sol.values[linking_variables_sub[w][i]]) for i in 1:length(linking_variables_sub[w])));
+function update_planning_problem_multi_cuts!(m::Model, subop_sol::Dict, planning_sol::NamedTuple,
+                                              linking_variables_sub::Dict;
+                                              iteration=nothing, matrix_range=nothing)
+    if matrix_range !== nothing
+        summary = cut_summary(subop_sol)
+        @info "Benders cuts" iteration summary before=range_summary(matrix_range)
+        if !isempty(summary.invalid) || !isempty(summary.impossible)
+            @warn "Check nonfinite cut data or positive slack with zero linking coefficients" iteration summary.invalid summary.impossible
+        end
+    end
 
+    for (w, sol) in subop_sol
+        names = linking_variables_sub[w]
+        cut = @constraint(m, sol.theta_coeff * m[:vTHETA][w] >= sol.op_cost +
+            sum(sol.lambda[i] * (variable_by_name(m, names[i]) - planning_sol.values[names[i]])
+                for i in eachindex(names)))
+        if matrix_range !== nothing
+            include_row!(matrix_range, MOI.get(backend(m), MOI.ConstraintFunction(), index(cut)))
+        end
+    end
+    if matrix_range !== nothing
+        @info "Planning matrix after cuts" iteration after=range_summary(matrix_range)
+    end
+    return nothing
 end
 
 function update_stab_param(γ,UB,LB,UB_old,LB_old)

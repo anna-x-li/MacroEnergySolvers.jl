@@ -7,6 +7,7 @@ module MacroEnergySolvers
     using Dates, Logging
 
     include("benders/solution_status.jl")
+    include("benders/diagnostics.jl")
     include("benders/planning.jl")
     include("benders/subproblems.jl")
     include("benders/regularization.jl")
